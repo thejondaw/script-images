@@ -30,9 +30,10 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from PIL import Image, ImageCms, ImageOps, ImageSequence
@@ -71,6 +72,9 @@ JPEG_BACKGROUND = (255, 255, 255)
 DATABASE_MAX_AGE_DAYS = 7
 
 EXIF_ORIENTATION = 0x0112
+
+# ClamAV verdicts that mean the file is safe to open
+CLEAN_VERDICTS = {"OK", "Empty file"}
 
 # Order of actions in the summary
 ACTIONS = ["converted", "resized", "stripped", "remuxed", "skipped", "failed"]
@@ -435,26 +439,21 @@ def warn_if_database_old():
         print(f"⚠️  ClamAV database is {age} days old. Run `sudo freshclam` to update it.")
 
 
-def find_infected(files):
-    """Scan all files in one run: ClamAV loads its database only once."""
+def scan(files):
+    """Yield (path, verdict) for each file as soon as ClamAV has checked it.
+
+    All files go through one clamscan run, because loading the database is the slow part.
+    """
     with tempfile.NamedTemporaryFile("w", suffix=".txt", dir=RESULT_DIR) as file_list:
         file_list.write("\n".join(str(path) for path in files))
         file_list.flush()
-        scan = subprocess.run(
-            ["clamscan", "--no-summary", "--infected", f"--file-list={file_list.name}"],
-            capture_output=True,
-            text=True,
-        )
 
-    # Exit code: 0 clean, 1 infected found, 2 error
-    if scan.returncode == 2:
-        sys.exit(f"❌ ClamAV scan failed, nothing processed:\n{(scan.stderr or scan.stdout).strip()}")
-
-    infected = set()
-    for line in scan.stdout.splitlines():
-        if line.endswith(" FOUND"):
-            infected.update(path for path in files if line.startswith(f"{path}: "))
-    return infected
+        command = ["clamscan", "--no-summary", f"--file-list={file_list.name}"]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as scanner:
+            for line in scanner.stdout:
+                # Example: target/photo.jpg: OK
+                path, _, verdict = line.rstrip("\n").rpartition(": ")
+                yield Path(path), verdict
 
 
 # ---------------------------------------------------------------- Main
@@ -548,38 +547,53 @@ def main():
         print("Nothing to do: no matching files in target/.")
         return 0
 
-    warn_if_database_old()
-    print(f"Scanning {len(files)} files with ClamAV...")
-    infected = find_infected(files)
-
-    for path in sorted(infected):
-        print(f"  ⚠️ infected {path.relative_to(TARGET_DIR)}")
-        if not args.dry_run:
-            move_into(path, QUARANTINE_DIR)
-
-    clean = [path for path in files if path not in infected]
-    taken = set()
-    jobs = [(path, unique_output_path(path, output_dir, f".{args.format}", taken)) for path in clean]
-
-    print(f"Processing {len(jobs)} files...")
-    results = []
-
     if args.format == "mp4":
-        for source, output in jobs:
-            result = process_video(source, output, args.max_size, args.dry_run)
-            report(result)
-            results.append(result)
+        # FFmpeg already uses all cores, so videos go one at a time
+        pool = ThreadPoolExecutor(max_workers=1)
+        task = partial(process_video, max_size=args.max_size, dry_run=args.dry_run)
     else:
-        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
-            futures = [
-                pool.submit(process_image, source, output, args.format, args.max_size, args.quality, args.dry_run)
-                for source, output in jobs
-            ]
-            for future in as_completed(futures):
-                result = future.result()
-                report(result)
-                results.append(result)
+        pool = ProcessPoolExecutor(max_workers=args.jobs)
+        task = partial(
+            process_image,
+            fmt=args.format,
+            max_size=args.max_size,
+            quality=args.quality,
+            dry_run=args.dry_run,
+        )
 
+    warn_if_database_old()
+    print(f"Scanning {len(files)} files with ClamAV, clean ones are processed right away...")
+
+    unscanned = set(files)
+    infected = []
+    futures = []
+    taken = set()
+
+    # Scanning and processing overlap: each file starts as soon as ClamAV clears it
+    with pool:
+        for path, verdict in scan(files):
+            if path not in unscanned:
+                continue
+
+            if verdict in CLEAN_VERDICTS:
+                unscanned.remove(path)
+                output = unique_output_path(path, output_dir, f".{args.format}", taken)
+                future = pool.submit(task, path, output)
+                future.add_done_callback(lambda finished: report(finished.result()))
+                futures.append(future)
+
+            elif verdict.endswith(" FOUND"):
+                unscanned.remove(path)
+                infected.append(path)
+                print(f"  ⚠️ infected {path.relative_to(TARGET_DIR)}  ({verdict.removesuffix(' FOUND')})")
+                if not args.dry_run:
+                    move_into(path, QUARANTINE_DIR)
+
+    # Files ClamAV couldn't check stay in target/ untouched
+    for path in sorted(unscanned):
+        print(f"  ❌ not scanned {path.relative_to(TARGET_DIR)}, left in target/")
+
+    results = [future.result() for future in futures]
     done = [result for result in results if result.action not in ("skipped", "failed")]
 
     if not args.dry_run:
@@ -594,12 +608,14 @@ def main():
             print(f"  {action:<10} {counts[action]}")
     if infected:
         print(f"  {'infected':<10} {len(infected)}")
+    if unscanned:
+        print(f"  {'unscanned':<10} {len(unscanned)}")
     if not args.dry_run and done:
         before = sum(result.size_before for result in done)
         after = sum(result.size_after for result in done)
         print(f"  {'size':<10} {human_size(before)} → {human_size(after)}")
 
-    return 1 if counts["failed"] else 0
+    return 1 if counts["failed"] or unscanned else 0
 
 
 if __name__ == "__main__":
